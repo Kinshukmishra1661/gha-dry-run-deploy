@@ -1,0 +1,70 @@
+# Manual deploy of database migrations.
+#   1. plan:   dry run against the target (applies everything in a transaction, rolls back)
+#   2. deploy: waits for approval (GitHub Environment "required reviewers"),
+#              takes a backup, applies, runs the smoke test
+# Set up once: Settings -> Environments -> "staging" and "production",
+# add the DATABASE_URL secret to each, and add required reviewers to "production".
+name: deploy
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Where to deploy
+        type: choice
+        options: [staging, production]
+        default: staging
+      dry_run_only:
+        description: Only run the dry run (no approval, no changes)
+        type: boolean
+        default: true
+
+concurrency:
+  group: deploy-${{ inputs.environment }}   # never two deploys to the same place at once
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}-plan   # plan env: same secrets, no reviewers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - name: Dry run
+        env: {DATABASE_URL: "${{ secrets.DATABASE_URL }}"}
+        run: python scripts/migrate.py --dry-run | tee plan.txt
+      - run: cat plan.txt >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: plan
+    if: ${{ !inputs.dry_run_only }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}        # pauses here for approval on production
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - name: Postgres client tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+      - name: Backup first
+        id: backup
+        run: echo "file=$(bash scripts/backup.sh backups)" >> "$GITHUB_OUTPUT"
+      - name: Keep the backup with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: pre-deploy-backup-${{ inputs.environment }}-${{ github.run_id }}
+          path: backups/
+          retention-days: 7
+      - name: Apply migrations
+        run: python scripts/migrate.py
+      - name: Smoke test
+        run: bash scripts/smoke.sh
+      - name: On failure
+        if: failure()
+        run: |
+          echo "Deploy failed. migrate.py runs in one transaction, so a failed migration changed nothing."
+          echo "If the smoke test failed after applying, restore from artifact ${{ steps.backup.outputs.file }} or fix forward."

@@ -1,0 +1,31 @@
+# Weekly: back up staging and restore it into a throwaway Postgres on the runner.
+# A backup you've never restored is a hope, not a backup.
+name: restore-rehearsal
+on:
+  schedule: [{cron: "17 3 * * 1"}]
+  workflow_dispatch: {}
+jobs:
+  rehearse:
+    runs-on: ubuntu-latest
+    environment: staging-plan
+    services:
+      postgres:
+        image: postgres:16          # match your server's major version
+        env: {POSTGRES_PASSWORD: postgres}
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      ADMIN_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - name: Postgres client tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+      - name: Back up and restore
+        run: |
+          file=$(bash scripts/backup.sh backups)
+          # staging keeps taking writes after the dump, so allow a small shortfall
+          python scripts/restore_rehearsal.py "$file" --tolerance 0.02

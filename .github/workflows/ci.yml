@@ -1,0 +1,40 @@
+# On every push: unit tests, then the whole deploy path against a throwaway Postgres:
+# dry run -> backup -> migrate -> smoke test -> restore rehearsal.
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: {POSTGRES_PASSWORD: postgres}
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      ADMIN_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt pytest
+      - name: Postgres 16 client tools (match the server)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - run: python -m pytest -q tests
+      - name: Rehearse the deploy path
+        run: |
+          psql -d postgres -c "create database app"
+          python scripts/migrate.py --dry-run
+          python scripts/migrate.py
+          psql "$DATABASE_URL" -c "insert into customers (email) select 'c'||g||'@example.test' from generate_series(1,100) g"
+          file=$(bash scripts/backup.sh backups)
+          bash scripts/smoke.sh
+          python scripts/restore_rehearsal.py "$file"
